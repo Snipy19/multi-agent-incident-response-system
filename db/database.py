@@ -13,7 +13,7 @@ import sqlite3
 import json
 import re
 from datetime import datetime, timezone
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 DB_PATH = "db/incidents.db"
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
@@ -331,11 +331,11 @@ def delete_otp(username: str):
 
 # ---------- INCIDENT FUNCTIONS ----------
 
-def save_incident(incident_id: str, user_id: str, result: dict):
+def save_incident(incident_id: str, user_id: str, result: dict, *, conn=None):
     # Store the complete structured workflow result so reports can be rebuilt
     # later without calling the LLM again.
-    with get_connection() as conn:
-        conn.execute("""
+    with get_connection() if conn is None else nullcontext(conn) as connection:
+        connection.execute("""
             INSERT INTO incidents (
                 id, user_id, created_at, raw_log, is_anomaly, anomaly_reason,
                 investigation_angles, investigation_findings,
@@ -452,14 +452,14 @@ def claim_next_analysis_job():
     """Claim one queued job; one local worker owns a job at a time."""
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT id FROM analysis_jobs WHERE status = 'queued' ORDER BY created_at LIMIT 1"
+            "SELECT id FROM analysis_jobs WHERE status = 'queued' AND cancel_requested = 0 ORDER BY created_at LIMIT 1"
         ).fetchone()
         if row is None:
             return None
         now = datetime.now(timezone.utc).isoformat()
         changed = conn.execute(
             """UPDATE analysis_jobs SET status = 'running', started_at = ?, heartbeat_at = ?
-               WHERE id = ? AND status = 'queued'""",
+               WHERE id = ? AND status = 'queued' AND cancel_requested = 0""",
             (now, now, row["id"]),
         ).rowcount
         if changed != 1:
@@ -478,7 +478,7 @@ def requeue_stale_analysis_jobs(max_age_minutes: int = 30):
     cutoff = datetime.now(timezone.utc).timestamp() - (max_age_minutes * 60)
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, started_at, heartbeat_at FROM analysis_jobs WHERE status = 'running'"
+            "SELECT id, started_at, heartbeat_at, cancel_requested FROM analysis_jobs WHERE status = 'running'"
         ).fetchall()
         for row in rows:
             last_seen = row["heartbeat_at"] or row["started_at"]
@@ -488,11 +488,22 @@ def requeue_stale_analysis_jobs(max_age_minutes: int = 30):
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             if parsed.timestamp() < cutoff:
+                if row["cancel_requested"]:
+                    conn.execute(
+                        """UPDATE analysis_jobs SET status = 'cancelled', completed_at = ?, heartbeat_at = NULL
+                           WHERE id = ? AND status = 'running' AND cancel_requested = 1""",
+                        (datetime.now(timezone.utc).isoformat(), row["id"]),
+                    )
+                    _append_job_event(conn, row["id"], {
+                        "type": "cancelled", "stage": "cancelled",
+                        "message": "Analysis cancelled after worker interruption.",
+                    })
+                    continue
                 conn.execute(
                     """UPDATE analysis_jobs
                        SET status = 'queued', started_at = NULL, heartbeat_at = NULL,
                            error = 'Worker restarted before the analysis completed.'
-                       WHERE id = ? AND status = 'running'""",
+                       WHERE id = ? AND status = 'running' AND cancel_requested = 0""",
                     (row["id"],),
                 )
 
@@ -519,17 +530,26 @@ def request_analysis_job_cancel(job_id: str, user_id: str) -> str | None:
         status = row["status"]
         if status in ("completed", "failed", "cancelled"):
             return status
-        conn.execute(
-            "UPDATE analysis_jobs SET cancel_requested = 1 WHERE id = ? AND user_id = ?",
-            (job_id, user_id),
-        )
         if status == "queued":
-            conn.execute(
-                "UPDATE analysis_jobs SET status = 'cancelled', completed_at = ? WHERE id = ? AND status = 'queued'",
-                (datetime.now(timezone.utc).isoformat(), job_id),
-            )
-            return "cancelled"
-        return "cancellation_requested"
+            changed = conn.execute(
+                """UPDATE analysis_jobs SET status = 'cancelled', cancel_requested = 1,
+                   completed_at = ? WHERE id = ? AND user_id = ? AND status = 'queued'""",
+                (datetime.now(timezone.utc).isoformat(), job_id, user_id),
+            ).rowcount
+            if changed:
+                _append_job_event(conn, job_id, {"type": "cancelled", "stage": "cancelled", "message": "Queued analysis cancelled."})
+                return "cancelled"
+        changed = conn.execute(
+            """UPDATE analysis_jobs SET cancel_requested = 1
+               WHERE id = ? AND user_id = ? AND status = 'running'""",
+            (job_id, user_id),
+        ).rowcount
+        if changed:
+            return "cancellation_requested"
+        current = conn.execute(
+            "SELECT status FROM analysis_jobs WHERE id = ? AND user_id = ?", (job_id, user_id)
+        ).fetchone()
+        return current["status"] if current else None
 
 
 def is_analysis_job_cancel_requested(job_id: str) -> bool:
@@ -541,27 +561,51 @@ def is_analysis_job_cancel_requested(job_id: str) -> bool:
     return bool(row and row["cancel_requested"])
 
 
-def cancel_running_analysis_job(job_id: str):
+def cancel_running_analysis_job(job_id: str, metrics: dict | None = None) -> bool:
     with get_connection() as conn:
-        conn.execute(
-            "UPDATE analysis_jobs SET status = 'cancelled', completed_at = ?, heartbeat_at = NULL WHERE id = ? AND status = 'running'",
-            (datetime.now(timezone.utc).isoformat(), job_id),
-        )
+        changed = conn.execute(
+            """UPDATE analysis_jobs SET status = 'cancelled', completed_at = ?, heartbeat_at = NULL,
+               metrics = ? WHERE id = ? AND status = 'running' AND cancel_requested = 1""",
+            (datetime.now(timezone.utc).isoformat(), json.dumps(metrics) if metrics is not None else None, job_id),
+        ).rowcount
+        if changed:
+            _append_job_event(conn, job_id, {
+                "type": "cancelled", "stage": "cancelled", "message": "Analysis cancelled at a pipeline boundary."
+            })
+        return changed == 1
+
+
+def _append_job_event(conn, job_id: str, event: dict):
+    row = conn.execute("SELECT events FROM analysis_jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is not None:
+        events = json.loads(row["events"] or "[]")
+        events.append(event)
+        conn.execute("UPDATE analysis_jobs SET events = ? WHERE id = ?", (json.dumps(events), job_id))
 
 
 def append_analysis_job_event(job_id: str, event: dict):
     with get_connection() as conn:
-        row = conn.execute(
-            "SELECT events FROM analysis_jobs WHERE id = ?", (job_id,)
-        ).fetchone()
-        if row is None:
-            return
-        events = json.loads(row["events"] or "[]")
-        events.append(event)
-        conn.execute(
-            "UPDATE analysis_jobs SET events = ? WHERE id = ?",
-            (json.dumps(events), job_id),
-        )
+        _append_job_event(conn, job_id, event)
+
+
+def persist_analysis_success(job_id: str, user_id: str, incident_id: str, result: dict, metrics: dict) -> bool:
+    """Commit the final job state, event and incident together unless cancellation won."""
+    with get_connection() as conn:
+        changed = conn.execute(
+            """UPDATE analysis_jobs SET status = 'completed', result = ?, metrics = ?,
+               completed_at = ?, heartbeat_at = NULL
+               WHERE id = ? AND user_id = ? AND status = 'running' AND cancel_requested = 0""",
+            (json.dumps({"incident_id": incident_id}), json.dumps(metrics),
+             datetime.now(timezone.utc).isoformat(), job_id, user_id),
+        ).rowcount
+        if changed != 1:
+            return False
+        save_incident(incident_id, user_id, result, conn=conn)
+        _append_job_event(conn, job_id, {
+            "type": "complete", "stage": "complete", "message": "Analysis complete.",
+            "incident_id": incident_id, "duration_ms": metrics.get("execution_duration_ms"),
+        })
+    return True
 
 
 def complete_analysis_job(job_id: str, result: dict, metrics: dict | None = None):
@@ -569,7 +613,7 @@ def complete_analysis_job(job_id: str, result: dict, metrics: dict | None = None
         conn.execute(
             """UPDATE analysis_jobs
                SET status = 'completed', result = ?, metrics = ?, completed_at = ?, heartbeat_at = NULL
-               WHERE id = ?""",
+               WHERE id = ? AND status IN ('queued', 'running') AND cancel_requested = 0""",
             (
                 json.dumps(result),
                 json.dumps(metrics) if metrics is not None else None,
@@ -590,13 +634,13 @@ def fail_analysis_job(job_id: str, error: str, metrics: dict | None = None):
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", candidate):
         candidate = "analysis_failed"
     with get_connection() as conn:
-        conn.execute(
+        changed = conn.execute(
             """UPDATE analysis_jobs SET status = 'failed', error = ?, completed_at = ?, heartbeat_at = NULL
-               WHERE id = ?""",
+               WHERE id = ? AND status IN ('queued', 'running') AND cancel_requested = 0""",
             (candidate, datetime.now(timezone.utc).isoformat(), job_id),
-        )
+        ).rowcount
 
-        if metrics is not None:
+        if metrics is not None and changed:
             conn.execute(
                 "UPDATE analysis_jobs SET metrics = ? WHERE id = ?",
                 (json.dumps(metrics), job_id),
@@ -611,7 +655,7 @@ def get_analysis_metrics_summary(user_id: str) -> dict:
             (user_id,),
         ).fetchall()
 
-    counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0}
+    counts = {"queued": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0}
     known_costs = []
     for row in rows:
         status = row["status"] if isinstance(row, dict) else row[0]
@@ -636,6 +680,7 @@ def get_analysis_metrics_summary(user_id: str) -> dict:
         "running": counts["running"],
         "completed": counts["completed"],
         "failed": failed,
+        "cancelled": counts["cancelled"],
         "failure_rate": round(failed / total, 4) if total else None,
         "known_cost_usd": round(sum(known_costs), 8) if known_costs else None,
         "cost_coverage": round(len(known_costs) / total, 4) if total else 0.0,

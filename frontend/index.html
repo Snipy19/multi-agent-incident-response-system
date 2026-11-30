@@ -225,6 +225,7 @@
             </div>
             <div class="action-row">
                 <button id="analyzeBtn" onclick="analyzeLog()">Run Analysis</button>
+                <button class="btn-secondary" id="cancelAnalysisBtn" onclick="cancelAnalysis()" style="display:none;">Cancel Analysis</button>
                 <button class="btn-secondary" id="newBtnTop" onclick="resetToNew()" style="display:none;">New Analysis</button>
                 <span class="loading" id="loadingMsg">Agents investigating &mdash; this may take 20&ndash;60s depending on complexity...</span>
             </div>
@@ -292,6 +293,7 @@
         ? window.location.origin
         : "http://127.0.0.1:8000";
     let activeIncidentId = null;
+    let activeJobId = null;
 
     // Remove tokens left by pre-cookie versions of the UI. Current browser
     // sessions are authenticated only by the HttpOnly cookie.
@@ -460,6 +462,8 @@
 
     function resetToNew() {
         activeIncidentId = null;
+        document.getElementById("loadingMsg").style.display = "none";
+        document.getElementById("progressPanel").style.display = "none";
         document.getElementById("pageTitle").textContent = "New Incident Analysis";
         document.getElementById("inputPanel").style.display = "block";
         document.getElementById("newBtnTop").style.display = "none";
@@ -480,6 +484,24 @@
         document.getElementById("agentCountWrap").style.display = loadTest ? "block" : "none";
     }
 
+    async function cancelAnalysis() {
+        if (!activeJobId) return;
+        const button = document.getElementById("cancelAnalysisBtn");
+        button.disabled = true;
+        try {
+            const response = await authFetch(`${API_BASE}/analyze/jobs/${encodeURIComponent(activeJobId)}`, {
+                method: "DELETE", headers: authHeaders()
+            });
+            if (handleAuthError(response)) return;
+            if (!response.ok) throw new Error(`Cancellation request returned ${response.status}`);
+            document.getElementById("loadingMsg").textContent = "Cancellation requested; waiting for the current stage to finish...";
+        } catch (err) {
+            document.getElementById("errorMsg").textContent = `Could not request cancellation: ${err.message}`;
+            document.getElementById("errorMsg").style.display = "block";
+            button.disabled = false;
+        }
+    }
+
     async function analyzeLog() {
         const logText = document.getElementById("logInput").value.trim();
         const btn = document.getElementById("analyzeBtn");
@@ -488,6 +510,7 @@
         const resultBox = document.getElementById("resultBox");
         const progressPanel = document.getElementById("progressPanel");
         const progressList = document.getElementById("progressList");
+        const cancelButton = document.getElementById("cancelAnalysisBtn");
 
         errorMsg.style.display = "none";
         resultBox.style.display = "none";
@@ -506,6 +529,7 @@
         }
 
         btn.disabled = true;
+        loading.textContent = "Agents investigating; this may take time depending on complexity...";
         loading.style.display = "inline";
         progressPanel.style.display = "block";
         progressList.innerHTML = "";
@@ -527,6 +551,9 @@
             if (handleAuthError(response)) return;
             if (!response.ok) throw new Error(`Server returned ${response.status}`);
             const queued = await response.json();
+            activeJobId = queued.job_id;
+            cancelButton.disabled = false;
+            cancelButton.style.display = "inline-block";
             let seenEvents = 0;
             let completed = false;
 
@@ -551,6 +578,15 @@
 
                 if (job.status === "failed") {
                     throw new Error("The analysis worker failed. Check the service logs for details.");
+                }
+                if (job.status === "cancelled") {
+                    loading.textContent = "Analysis cancelled. No incident was saved.";
+                    completed = true;
+                    continue;
+                }
+                if (job.cancel_requested) {
+                    loading.textContent = "Cancellation requested; waiting for the current stage to finish...";
+                    cancelButton.disabled = true;
                 }
                 if (job.status === "completed") {
                     const incidentId = job.result && job.result.incident_id;
@@ -577,8 +613,10 @@
             errorMsg.textContent = "Error: " + err.message + " - confirm the backend is running on port 8000.";
             errorMsg.style.display = "block";
         } finally {
+            activeJobId = null;
+            cancelButton.style.display = "none";
             btn.disabled = false;
-            loading.style.display = "none";
+            if (loading.textContent !== "Analysis cancelled. No incident was saved.") loading.style.display = "none";
         }
     }
 

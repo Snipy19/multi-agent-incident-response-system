@@ -385,6 +385,23 @@ def test_analysis_job_submission_is_durable_and_user_scoped(api_client, monkeypa
     assert hidden.status_code == 404
 
 
+def test_cancel_analysis_job_is_owner_scoped_and_visible_in_status(api_client, monkeypatch):
+    monkeypatch.setattr("main.start_analysis_worker", lambda: None)
+    alice = create_account(api_client, "cancelalice", "cancelalice@example.com")
+    bob = create_account(api_client, "cancelbob", "cancelbob@example.com")
+    alice_headers = {"Authorization": f"Bearer {alice['access_token']}"}
+    bob_headers = {"Authorization": f"Bearer {bob['access_token']}"}
+    queued = api_client.post("/analyze/jobs", json={"raw_log": "CRITICAL checkout-api database timeout"}, headers=alice_headers)
+    job_id = queued.json()["job_id"]
+    assert api_client.delete(f"/analyze/jobs/{job_id}", headers=bob_headers).status_code == 404
+    cancelled = api_client.delete(f"/analyze/jobs/{job_id}", headers=alice_headers)
+    assert cancelled.json()["status"] == "cancelled"
+    status = api_client.get(f"/analyze/jobs/{job_id}", headers=alice_headers).json()
+    assert status["status"] == "cancelled"
+    assert status["cancel_requested"] is True
+    assert status["events"][-1]["type"] == "cancelled"
+
+
 def test_analysis_metrics_are_authenticated_and_user_scoped(api_client, monkeypatch):
     monkeypatch.setattr("main.start_analysis_worker", lambda: None)
     alice = create_account(api_client, "metricsalice", "metricsalice@example.com")

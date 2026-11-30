@@ -119,6 +119,35 @@ def test_queued_analysis_job_can_be_cancelled_by_owner(isolated_database):
     assert isolated_database.request_analysis_job_cancel("job-cancel", "user-1") == "cancelled"
     stored = isolated_database.get_analysis_job("job-cancel", "user-1")
     assert stored["status"] == "cancelled"
+    assert stored["events"][-1]["type"] == "cancelled"
+    assert isolated_database.claim_next_analysis_job() is None
+
+
+def test_running_cancel_wins_over_final_incident_persistence(isolated_database):
+    isolated_database.create_analysis_job("job-running", "user-1", {"raw_log": "ERROR timeout"})
+    assert isolated_database.claim_next_analysis_job()["status"] == "running"
+    assert isolated_database.request_analysis_job_cancel("job-running", "user-2") is None
+    assert isolated_database.request_analysis_job_cancel("job-running", "user-1") == "cancellation_requested"
+    assert not isolated_database.persist_analysis_success(
+        "job-running", "user-1", "incident-cancelled", incident_result(), {"execution_duration_ms": 3.0}
+    )
+    assert isolated_database.get_incident_by_id("incident-cancelled", "user-1") is None
+    assert isolated_database.cancel_running_analysis_job("job-running", {"execution_duration_ms": 3.0})
+    stored = isolated_database.get_analysis_job("job-running", "user-1")
+    assert stored["status"] == "cancelled"
+    assert stored["metrics"]["execution_duration_ms"] == 3.0
+    assert stored["events"][-1]["type"] == "cancelled"
+
+
+def test_analysis_success_persists_job_and_incident_together(isolated_database):
+    isolated_database.create_analysis_job("job-success", "user-1", {"raw_log": "ERROR timeout"})
+    isolated_database.claim_next_analysis_job()
+    assert isolated_database.persist_analysis_success(
+        "job-success", "user-1", "incident-success", incident_result(), {"execution_duration_ms": 4.0}
+    )
+    assert isolated_database.get_analysis_job("job-success", "user-1")["result"] == {"incident_id": "incident-success"}
+    assert isolated_database.get_incident_by_id("incident-success", "user-1") is not None
+    assert isolated_database.request_analysis_job_cancel("job-success", "user-1") == "completed"
 
 
 def test_analysis_metrics_summary_is_durable_and_user_scoped(isolated_database):

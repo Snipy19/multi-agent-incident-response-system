@@ -567,6 +567,7 @@ def analysis_job_status(job_id: str, current_user: dict = Depends(get_current_us
         "events": job["events"],
         "result": job["result"],
         "metrics": job["metrics"],
+        "cancel_requested": bool(job["cancel_requested"]),
         "error": (
             "Analysis failed. Check the service logs or contact an operator."
             if job["status"] == "failed" else None
@@ -580,8 +581,6 @@ def cancel_analysis_job(job_id: str, current_user: dict = Depends(get_current_us
     status = request_analysis_job_cancel(job_id, current_user["user_id"])
     if status is None:
         raise HTTPException(status_code=404, detail="Analysis job not found")
-    if status in ("completed", "failed", "cancelled"):
-        return {"job_id": job_id, "status": status}
     return {"job_id": job_id, "status": status}
 
 

@@ -14,13 +14,12 @@ from datetime import datetime, timezone
 from db.database import (
     append_analysis_job_event,
     claim_next_analysis_job,
-    complete_analysis_job,
     fail_analysis_job,
     heartbeat_analysis_job,
     is_analysis_job_cancel_requested,
     cancel_running_analysis_job,
+    persist_analysis_success,
     requeue_stale_analysis_jobs,
-    save_incident,
 )
 from utils.telemetry import finish_run, start_run
 
@@ -70,10 +69,25 @@ class AnalysisWorker:
         start_run(job["id"])
         metrics = None
         queue_wait_ms = None
+
+        def stop_if_cancelled() -> bool:
+            if not is_analysis_job_cancel_requested(job["id"]):
+                return False
+            cancelled_metrics = finish_run(job["id"])
+            cancelled_metrics["queue_wait_ms"] = queue_wait_ms
+            cancelled_metrics["execution_duration_ms"] = round((time.perf_counter() - job_started) * 1000, 1)
+            cancel_running_analysis_job(job["id"], metrics=cancelled_metrics)
+            return True
+
         try:
+            if stop_if_cancelled():
+                return
             # Import the graph only inside the worker. Authentication, health
             # checks, and job submission never load the expensive LLM/RAG stack.
             from graph import app as graph_app
+
+            if stop_if_cancelled():
+                return
 
             current_state = dict(job["request_state"])
             current_state["investigation_findings"] = []
@@ -87,13 +101,7 @@ class AnalysisWorker:
             })
             stage_started = time.perf_counter()
             for update in graph_app.stream(job["request_state"], stream_mode="updates"):
-                if is_analysis_job_cancel_requested(job["id"]):
-                    append_analysis_job_event(job["id"], {
-                        "type": "cancelled",
-                        "stage": "cancelled",
-                        "message": "Analysis cancelled at a pipeline boundary.",
-                    })
-                    cancel_running_analysis_job(job["id"])
+                if stop_if_cancelled():
                     return
                 for node, node_update in update.items():
                     if not isinstance(node_update, dict):
@@ -132,27 +140,19 @@ class AnalysisWorker:
                     heartbeat_analysis_job(job["id"])
                     append_analysis_job_event(job["id"], event)
 
+            if stop_if_cancelled():
+                return
             result = current_state
             incident_id = str(uuid.uuid4())
-            save_incident(incident_id, job["user_id"], result)
-            append_analysis_job_event(job["id"], {
-                "type": "complete",
-                "stage": "complete",
-                "message": "Analysis complete.",
-                "incident_id": incident_id,
-                "duration_ms": round((time.perf_counter() - job_started) * 1000, 1),
-            })
             metrics = finish_run(job["id"])
             metrics["queue_wait_ms"] = queue_wait_ms
             metrics["execution_duration_ms"] = round(
                 (time.perf_counter() - job_started) * 1000,
                 1,
             )
-            complete_analysis_job(
-                job["id"],
-                {"incident_id": incident_id},
-                metrics=metrics,
-            )
+            if not persist_analysis_success(job["id"], job["user_id"], incident_id, result, metrics):
+                cancel_running_analysis_job(job["id"], metrics=metrics)
+                return
             print(
                 f"[JOBS] Analysis job {job['id']} completed "
                 f"duration_ms={round((time.perf_counter() - job_started) * 1000, 1)}"
@@ -165,6 +165,9 @@ class AnalysisWorker:
                     (time.perf_counter() - job_started) * 1000,
                     1,
                 )
+            if is_analysis_job_cancel_requested(job["id"]):
+                cancel_running_analysis_job(job["id"], metrics=metrics)
+                return
             append_analysis_job_event(job["id"], {
                 "type": "error",
                 "stage": "error",
