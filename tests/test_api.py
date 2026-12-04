@@ -385,6 +385,54 @@ def test_analysis_job_submission_is_durable_and_user_scoped(api_client, monkeypa
     assert hidden.status_code == 404
 
 
+def test_analysis_job_retry_reuses_job_without_consuming_another_quota(api_client, monkeypatch):
+    monkeypatch.setattr("main.start_analysis_worker", lambda: None)
+    monkeypatch.setenv("ANALYSIS_RATE_LIMIT_PER_HOUR", "1")
+    alice = create_account(api_client, "retryalice", "retryalice@example.com")
+    bob = create_account(api_client, "retrybob", "retrybob@example.com")
+    alice_headers = {
+        "Authorization": f"Bearer {alice['access_token']}",
+        "Idempotency-Key": "same-request-1234",
+    }
+    bob_headers = {
+        "Authorization": f"Bearer {bob['access_token']}",
+        "Idempotency-Key": "same-request-1234",
+    }
+    payload = {"raw_log": "CRITICAL checkout-api database timeout"}
+
+    first = api_client.post("/analyze/jobs", json=payload, headers=alice_headers)
+    second = api_client.post("/analyze/jobs", json=payload, headers=alice_headers)
+    other_user = api_client.post("/analyze/jobs", json=payload, headers=bob_headers)
+    changed = api_client.post(
+        "/analyze/jobs", json={"raw_log": "CRITICAL checkout-api cache timeout"}, headers=alice_headers
+    )
+
+    assert first.status_code == second.status_code == other_user.status_code == 202
+    assert first.json()["job_id"] == second.json()["job_id"]
+    assert second.json()["replayed"] is True
+    assert other_user.json()["job_id"] != first.json()["job_id"]
+    assert changed.status_code == 409
+    alice_id = database.get_user_by_username("retryalice")["id"]
+    with database.get_connection() as conn:
+        rows = conn.execute(
+            "SELECT idempotency_key_hash FROM analysis_jobs WHERE user_id = ?",
+            (alice_id,),
+        ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["idempotency_key_hash"] != "same-request-1234"
+
+
+def test_analysis_job_rejects_invalid_idempotency_key(api_client, monkeypatch):
+    monkeypatch.setattr("main.start_analysis_worker", lambda: None)
+    account = create_account(api_client, "retryinvalid", "retryinvalid@example.com")
+    response = api_client.post(
+        "/analyze/jobs",
+        json={"raw_log": "CRITICAL checkout-api database timeout"},
+        headers={"Authorization": f"Bearer {account['access_token']}", "Idempotency-Key": "bad key"},
+    )
+    assert response.status_code == 400
+
+
 def test_cancel_analysis_job_is_owner_scoped_and_visible_in_status(api_client, monkeypatch):
     monkeypatch.setattr("main.start_analysis_worker", lambda: None)
     alice = create_account(api_client, "cancelalice", "cancelalice@example.com")

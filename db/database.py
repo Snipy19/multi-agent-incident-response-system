@@ -164,6 +164,8 @@ def init_db():
                 started_at TEXT,
                 heartbeat_at TEXT,
                 cancel_requested INTEGER NOT NULL DEFAULT 0,
+                idempotency_key_hash TEXT,
+                request_fingerprint TEXT,
                 completed_at TEXT
             )
         """)
@@ -195,6 +197,14 @@ def init_db():
             conn.execute("ALTER TABLE analysis_jobs ADD COLUMN metrics TEXT")
         if "cancel_requested" not in job_columns:
             conn.execute("ALTER TABLE analysis_jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0")
+        if "idempotency_key_hash" not in job_columns:
+            conn.execute("ALTER TABLE analysis_jobs ADD COLUMN idempotency_key_hash TEXT")
+        if "request_fingerprint" not in job_columns:
+            conn.execute("ALTER TABLE analysis_jobs ADD COLUMN request_fingerprint TEXT")
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS analysis_jobs_user_idempotency_idx "
+            "ON analysis_jobs (user_id, idempotency_key_hash)"
+        )
     backend = "postgresql" if _uses_postgres() else "sqlite"
     print(f"[DATABASE] Tables are ready ({backend}): users, incidents, password_reset_otps, analysis_jobs")
 
@@ -415,21 +425,49 @@ def delete_incident(incident_id: str, user_id: str) -> bool:
 
 # ---------- ANALYSIS JOB QUEUE ----------
 
-def create_analysis_job(job_id: str, user_id: str, request_state: dict):
+def get_idempotent_analysis_job(user_id: str, key_hash: str):
+    """Find only this user's job by an opaque hashed request key."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """SELECT id, status, request_fingerprint FROM analysis_jobs
+               WHERE user_id = ? AND idempotency_key_hash = ?""",
+            (user_id, key_hash),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def create_analysis_job(
+    job_id: str, user_id: str, request_state: dict,
+    idempotency_key_hash: str | None = None, request_fingerprint: str | None = None,
+):
     """Persist a queued analysis before a worker is allowed to execute it."""
     with get_connection() as conn:
-        conn.execute(
+        inserted = conn.execute(
             """INSERT INTO analysis_jobs
-               (id, user_id, request_state, status, events, created_at)
-               VALUES (?, ?, ?, 'queued', ?, ?)""",
+               (id, user_id, request_state, status, events, created_at,
+                idempotency_key_hash, request_fingerprint)
+               VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)
+               ON CONFLICT (user_id, idempotency_key_hash) DO NOTHING""",
             (
                 job_id,
                 user_id,
                 json.dumps(request_state),
                 json.dumps([{"type": "queued", "message": "Analysis queued."}]),
                 datetime.now(timezone.utc).isoformat(),
+                idempotency_key_hash,
+                request_fingerprint,
             ),
-        )
+        ).rowcount
+        if inserted:
+            return {"id": job_id, "status": "queued", "replayed": False}
+        existing = conn.execute(
+            """SELECT id, status, request_fingerprint FROM analysis_jobs
+               WHERE user_id = ? AND idempotency_key_hash = ?""",
+            (user_id, idempotency_key_hash),
+        ).fetchone()
+        if existing is None or existing["request_fingerprint"] != request_fingerprint:
+            raise ValueError("Idempotency key was already used for different input")
+        return {"id": existing["id"], "status": existing["status"], "replayed": True}
 
 
 def get_analysis_job(job_id: str, user_id: str):

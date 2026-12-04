@@ -12,10 +12,11 @@ import secrets
 import json
 import re
 import logging
+import hashlib
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,7 +31,8 @@ from db.database import (
     create_user, get_user_by_username, get_user_by_email, update_user_password,
     get_user_by_google_id, create_google_user,
     save_otp, get_otp, delete_otp, verify_otp, consume_otp,
-    create_analysis_job, get_analysis_job, get_analysis_metrics_summary,
+    create_analysis_job, get_analysis_job, get_idempotent_analysis_job,
+    get_analysis_metrics_summary,
     request_analysis_job_cancel,
     consume_rate_limit
 )
@@ -535,20 +537,55 @@ def analyze_incident(request: LogRequest, current_user: dict = Depends(get_curre
 
 
 @app.post("/analyze/jobs", status_code=202)
-def submit_analysis_job(request: LogRequest, current_user: dict = Depends(get_current_user)):
+def submit_analysis_job(
+    request: LogRequest,
+    current_user: dict = Depends(get_current_user),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
     """Queue an analysis and return immediately with a durable job id."""
     job_id = str(uuid.uuid4())
     initial_state = build_initial_state(request, telemetry_id=job_id)
+    key_hash = None
+    fingerprint = None
+    if idempotency_key is not None:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{8,128}", idempotency_key):
+            raise HTTPException(status_code=400, detail="Idempotency-Key must be 8-128 letters, digits, dots, hyphens, or underscores")
+        key_hash = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
+        fingerprint_input = {
+            "raw_log": initial_state["raw_log"],
+            "agent_mode": initial_state["agent_mode"],
+            "requested_agent_count": initial_state["requested_agent_count"],
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(fingerprint_input, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        existing = get_idempotent_analysis_job(current_user["user_id"], key_hash)
+        if existing is not None:
+            if existing["request_fingerprint"] != fingerprint:
+                raise HTTPException(status_code=409, detail="Idempotency key was already used for different input")
+            if existing["status"] == "queued" and analysis_worker_enabled():
+                start_analysis_worker()
+            return {
+                "job_id": existing["id"], "status": existing["status"], "replayed": True,
+                "message": "Existing analysis job returned. Poll the job endpoint for its status.",
+            }
     enforce_analysis_rate_limit(current_user)
-    create_analysis_job(job_id, current_user["user_id"], initial_state)
+    try:
+        created = create_analysis_job(
+            job_id, current_user["user_id"], initial_state, key_hash, fingerprint
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     # In a split deployment the API only queues work; the standalone worker
     # owns execution. Preserve the local one-container default when enabled.
     if analysis_worker_enabled():
         start_analysis_worker()
     return {
-        "job_id": job_id,
-        "status": "queued",
-        "message": "Analysis queued. Poll the job endpoint for completion.",
+        "job_id": created["id"],
+        "status": created["status"],
+        "replayed": created["replayed"],
+        "message": "Existing analysis job returned. Poll the job endpoint for its status."
+        if created["replayed"] else "Analysis queued. Poll the job endpoint for completion.",
     }
 
 

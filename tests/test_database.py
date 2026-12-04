@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -106,6 +107,22 @@ def test_analysis_job_claim_and_completion_round_trip(isolated_database):
     assert stored["status"] == "completed"
     assert stored["result"] == {"incident_id": "incident-1"}
     assert stored["heartbeat_at"] is None
+
+
+def test_concurrent_idempotent_submission_creates_one_job(isolated_database):
+    def submit(job_id):
+        return isolated_database.create_analysis_job(
+            job_id, "user-1", {"raw_log": "ERROR database timeout"}, "shared-key-hash", "payload-hash"
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ("job-first", "job-second")))
+
+    assert results[0]["id"] == results[1]["id"]
+    assert sorted(result["replayed"] for result in results) == [False, True]
+    with isolated_database.get_connection() as conn:
+        count = conn.execute("SELECT COUNT(*) AS total FROM analysis_jobs WHERE user_id = ?", ("user-1",)).fetchone()["total"]
+    assert count == 1
 
 
 def test_queued_analysis_job_can_be_cancelled_by_owner(isolated_database):

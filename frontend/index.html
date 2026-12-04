@@ -294,6 +294,7 @@
         : "http://127.0.0.1:8000";
     let activeIncidentId = null;
     let activeJobId = null;
+    let pendingSubmission = null;
 
     // Remove tokens left by pre-cookie versions of the UI. Current browser
     // sessions are authenticated only by the HttpOnly cookie.
@@ -462,6 +463,7 @@
 
     function resetToNew() {
         activeIncidentId = null;
+        pendingSubmission = null;
         document.getElementById("loadingMsg").style.display = "none";
         document.getElementById("progressPanel").style.display = "none";
         document.getElementById("pageTitle").textContent = "New Incident Analysis";
@@ -536,16 +538,20 @@
 
         const agentMode = document.getElementById("agentMode").value;
         const targetAgentCount = Number(document.getElementById("targetAgentCount").value);
-
+        const payload = {
+            raw_log: logText,
+            agent_mode: agentMode,
+            target_agent_count: agentMode === "load_test" ? targetAgentCount : null
+        };
+        const payloadText = JSON.stringify(payload);
         try {
+            if (!pendingSubmission || pendingSubmission.payloadText !== payloadText) {
+                pendingSubmission = { payloadText, key: crypto.randomUUID() };
+            }
             const response = await authFetch(`${API_BASE}/analyze/jobs`, {
                 method: "POST",
-                headers: { "Content-Type": "application/json", ...authHeaders() },
-                body: JSON.stringify({
-                    raw_log: logText,
-                    agent_mode: agentMode,
-                    target_agent_count: agentMode === "load_test" ? targetAgentCount : null
-                })
+                headers: { "Content-Type": "application/json", "Idempotency-Key": pendingSubmission.key, ...authHeaders() },
+                body: payloadText
             });
 
             if (handleAuthError(response)) return;
@@ -577,9 +583,11 @@
                 seenEvents = events.length;
 
                 if (job.status === "failed") {
+                    pendingSubmission = null;
                     throw new Error("The analysis worker failed. Check the service logs for details.");
                 }
                 if (job.status === "cancelled") {
+                    pendingSubmission = null;
                     loading.textContent = "Analysis cancelled. No incident was saved.";
                     completed = true;
                     continue;
@@ -600,6 +608,7 @@
                     const incident = await incidentResponse.json();
                     activeIncidentId = incident.id;
                     renderResult(incident);
+                    pendingSubmission = null;
                     loadIncidentList();
                     document.getElementById("newBtnTop").style.display = "inline-block";
                     completed = true;

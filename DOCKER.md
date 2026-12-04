@@ -92,3 +92,11 @@ python -m services.worker_runner
 
 The worker consumes the durable analysis queue from the shared database. The
 default remains enabled for the local one-container workflow.
+
+## Safe analysis retries
+
+`POST /analyze/jobs` accepts an optional `Idempotency-Key` header. Reuse the
+same key and request body when retrying an uncertain submission: the API
+returns the existing job ID rather than scheduling another analysis. A key
+reused with different input returns HTTP 409. Keys are scoped to each account
+and stored as hashes. The browser generates a fresh key for each new analysis.
